@@ -256,39 +256,76 @@ def discover_playlists(input_dir, only_filter=None):
 # Incremental Build Cache
 # ---------------------------------------------------------------------------
 
+def get_file_hash(path):
+    """MD5 of a file, read in chunks (blobs can be hundreds of MB)."""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def get_xml_hash(xml_path):
     """Return MD5 hash of the XML file for change detection."""
+    return get_file_hash(xml_path)
+
+
+def get_playlist_hash(playlist):
+    """Composite build-cache key: XML + overrides + config.ini.
+
+    The cache must invalidate when any input that can change the output
+    changes — not just the XML. Computed BEFORE the build runs so an
+    edit during a long build cannot be mislabelled as built.
+    """
     h = hashlib.md5()
-    with open(xml_path, "rb") as f:
-        h.update(f.read())
+    h.update(get_file_hash(playlist["xml_path"]).encode())
+    ov = playlist.get("overrides_path")
+    if ov:
+        try:
+            h.update(get_file_hash(ov).encode())
+        except OSError:
+            h.update(b"no-overrides")
+    script_dir = Path(__file__).parent
+    for extra in ("config.ini", "playlist_generator.py", "build_site.py"):
+        try:
+            h.update(get_file_hash(script_dir / extra).encode())
+        except OSError:
+            pass
     return h.hexdigest()
 
 
 def load_build_state(output_dir):
-    """Load incremental build state from output/.build_state.json."""
+    """Load incremental build state; corrupt state degrades to {} (full rebuild)."""
     state_path = Path(output_dir) / ".build_state.json"
     if state_path.exists():
-        with open(state_path, encoding='utf-8') as f:
-            return json.load(f)
+        try:
+            with open(state_path, encoding='utf-8') as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (ValueError, OSError):
+            print(f"  WARNING: corrupt build state at {state_path}; rebuilding all")
+            return {}
     return {}
 
 
 def save_build_state(output_dir, state):
-    """Save incremental build state."""
+    """Save incremental build state atomically (temp file + os.replace)."""
     state_path = Path(output_dir) / ".build_state.json"
-    with open(state_path, "w", encoding='utf-8') as f:
+    tmp_path = state_path.with_suffix(".json.tmp")
+    with open(tmp_path, "w", encoding='utf-8') as f:
         json.dump(state, f, indent=2)
+    os.replace(tmp_path, state_path)
 
 
 def needs_rebuild(playlist, build_state, force=False):
-    """Determine if a playlist needs to be rebuilt."""
+    """Determine if a playlist needs to be rebuilt (composite key)."""
     if force:
         return True
     slug = playlist["slug"]
     if slug not in build_state:
         return True
     stored_hash = build_state[slug].get("xml_hash")
-    current_hash = get_xml_hash(playlist["xml_path"])
+    current_hash = get_playlist_hash(playlist)
     return stored_hash != current_hash
 
 
@@ -312,6 +349,13 @@ def build_playlist(playlist, output_dir, config, covers_mode=False, dry_run=Fals
 
     # Ensure output dir exists
     playlist_output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Remove stale metadata up front: success is proven only when the
+    # generator exits 0 AND recreates playlist_meta.json in this run.
+    # (Inheriting a previous run's meta is how failed builds got cached.)
+    meta_path_pre = playlist_output_dir / "playlist_meta.json"
+    if meta_path_pre.exists():
+        meta_path_pre.unlink()
 
     # Build command for playlist_generator.py
     script_dir = Path(__file__).parent
@@ -344,28 +388,22 @@ def build_playlist(playlist, output_dir, config, covers_mode=False, dry_run=Fals
         print(f"  ERROR building {playlist['name']}:")
         if result.stderr:
             print(result.stderr[-2000:])
-        # Still try to read meta if it was written before the crash
-        meta_path = playlist_output_dir / "playlist_meta.json"
-        if meta_path.exists():
-            with open(meta_path, encoding='utf-8') as f:
-                return json.load(f)
+        # Failed build: never return stale/synthetic metadata — the caller
+        # must not record a clean hash for this playlist.
         return None
 
-    # Load the metadata JSON that playlist_generator.py emits
+    # Load the metadata JSON that playlist_generator.py emits.
+    # It was deleted before the run, so its presence proves this run wrote it.
     meta_path = playlist_output_dir / "playlist_meta.json"
     if meta_path.exists():
-        with open(meta_path, encoding='utf-8') as f:
-            return json.load(f)
-    else:
-        # Fallback minimal metadata
-        return {
-            "name": playlist["name"],
-            "slug": slug,
-            "track_count": 0,
-            "tracks": [],
-            "year_range": "",
-            "url": f"playlists/{slug}/",
-        }
+        try:
+            with open(meta_path, encoding='utf-8') as f:
+                return json.load(f)
+        except (ValueError, OSError) as e:
+            print(f"  ERROR: unreadable metadata for {playlist['name']}: {e}")
+            return None
+    print(f"  ERROR: generator exited 0 but wrote no metadata for {playlist['name']}")
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -891,24 +929,34 @@ def main():
 
 
     def process_playlist(playlist):
-        meta = None
-        if needs_rebuild(playlist, build_state, force=force_rebuild):
+        # Snapshot the composite hash BEFORE any build: an XML/overrides
+        # edit during a long build must not be recorded against old output.
+        pre_hash = None if args.dry_run else get_playlist_hash(playlist)
+        meta_path = output_dir / "playlists" / playlist["slug"] / "playlist_meta.json"
+        if needs_rebuild(playlist, build_state, force=force_rebuild) or not meta_path.exists():
+            # Missing metadata means we cannot trust a cache hit — rebuild.
             meta = build_playlist(
                 playlist, str(output_dir), config,
                 covers_mode=config.get("covers_mode", False),
                 dry_run=args.dry_run,
                 verbose=verbose,
             )
-            return ('built', playlist, meta)
-        else:
-            meta_path = output_dir / "playlists" / playlist["slug"] / "playlist_meta.json"
-            if meta_path.exists():
-                with open(meta_path, encoding='utf-8') as f:
-                    meta = json.load(f)
-                return ('skipped_cached', playlist, meta)
-            else:
-                meta = {"name": playlist["name"], "slug": playlist["slug"], "tracks": [], "track_count": 0}
-                return ('skipped_nocached', playlist, meta)
+            # 'failed' (not 'built') when meta is None: caller records no hash.
+            status = 'built' if meta else 'failed'
+            return (status, playlist, meta, pre_hash)
+        try:
+            with open(meta_path, encoding='utf-8') as f:
+                meta = json.load(f)
+        except (ValueError, OSError):
+            meta = build_playlist(
+                playlist, str(output_dir), config,
+                covers_mode=config.get("covers_mode", False),
+                dry_run=args.dry_run,
+                verbose=verbose,
+            )
+            status = 'built' if meta else 'failed'
+            return (status, playlist, meta, pre_hash)
+        return ('skipped_cached', playlist, meta, pre_hash)
 
     # Dictionary to keep the correct original order while collecting metas
     order_map = {p['slug']: idx for idx, p in enumerate(playlists)}
@@ -917,17 +965,29 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         futures = {executor.submit(process_playlist, p): p for p in playlists}
         for future in concurrent.futures.as_completed(futures):
-            status, playlist, meta = future.result()
+            _p = futures[future]
+            try:
+                status, playlist, meta, pre_hash = future.result()
+            except Exception as e:
+                # One bad playlist must not abort the whole build.
+                print(f"  ERROR building {_p['name']}: {type(e).__name__}: {e}")
+                status, playlist, meta, pre_hash = 'failed', _p, None, None
             all_playlist_meta[order_map[playlist['slug']]] = meta
-            
-            if status == 'built':
-                if meta and not args.dry_run:
+
+            if status == 'built' and meta:
+                if not args.dry_run:
                     new_build_state[playlist["slug"]] = {
-                        "xml_hash": get_xml_hash(playlist["xml_path"]),
+                        "xml_hash": pre_hash,
                         "built_at": datetime.now(timezone.utc).isoformat(),
                         "track_count": meta.get("track_count", 0),
                     }
                 built_count += 1
+            elif status == 'failed':
+                # No hash recorded: next run retries this playlist.
+                # Drop any stale entry so it cannot masquerade as clean.
+                new_build_state.pop(playlist["slug"], None)
+                print(f"  FAILED: {playlist['name']} (will retry next run)")
+                skipped_count += 1
             else:
                 if status == 'skipped_cached':
                     print(f"  Skipped (unchanged): {playlist['name']}")
