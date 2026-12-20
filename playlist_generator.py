@@ -319,10 +319,12 @@ def get_deezer_id(file_path: str) -> str | None:
         return None
     if not file_path or not os.path.exists(file_path):
         return None
-    ext = os.path.splitext(file_path)[1].lower()
+    resolved_path = file_path
+    
+    ext = os.path.splitext(resolved_path)[1].lower()
     try:
         if ext == ".m4a":
-            tags = MP4(file_path)
+            tags = MP4(resolved_path)
             for key, vals in tags.items():
                 if "deezer" in key.lower():
                     v = vals[0] if isinstance(vals, list) else vals
@@ -333,7 +335,7 @@ def get_deezer_id(file_path: str) -> str | None:
                     if v.isdigit():
                         return v
         else:
-            tags = ID3(file_path)
+            tags = ID3(resolved_path)
             for key in tags.keys():
                 if key.startswith("TXXX:") and "deezer" in key.lower():
                     val = str(tags[key].text[0]).strip()
@@ -355,24 +357,27 @@ def get_embedded_artwork(file_path: str) -> bytes | None:
         return None
     if not file_path or not os.path.exists(file_path):
         return None
-    ext = os.path.splitext(file_path)[1].lower()
+    resolved_path = file_path
+    
+    ext = os.path.splitext(resolved_path)[1].lower()
     try:
         if ext == ".m4a":
-            tags = MP4(file_path)
+            tags = MP4(resolved_path)
             covers = tags.get("covr", [])
             if covers:
                 return bytes(covers[0])
-            return None
         else:
-            tags = ID3(file_path)
+            tags = ID3(resolved_path)
             apic_frames = [v for k, v in tags.items() if k.startswith("APIC")]
             if not apic_frames:
                 return None
             # Prefer picture type 3 (Cover front), fall back to any APIC
             cover = next((f for f in apic_frames if f.type == 3), apic_frames[0])
-            return cover.data or None
+            data = cover.data
+            return data if data else None
     except Exception:
         return None
+    return None
 
 
 def get_deezer_artwork(deezer_id: str, session: requests.Session) -> bytes | None:
@@ -432,37 +437,44 @@ def find_mbid_by_album_artist(album: str, artist: str, session: requests.Session
     # Strategy 1: Strict album + artist
     if max_attempts >= 1:
         try:
-            data = mb_get("release", {"query": f'release:"{album}" AND artist:"{artist}"', "limit": MB_SEARCH_LIMIT}, session, delay_ref)
+            query = f'release:"{album}" AND artist:"{artist}"'
+            data = mb_get("release", {"query": query, "limit": MB_SEARCH_LIMIT}, session, delay_ref)
             releases = data.get("releases", [])
             if releases:
                 return releases[0]["id"]
         except Exception:
             pass
 
-    # Strategy 2: Loose album + artist
+    # Strategy 2: Looser album + artist
     if max_attempts >= 2:
         try:
-            data = mb_get("release", {"query": f'"{album}" "{artist}"', "limit": MB_SEARCH_LIMIT}, session, delay_ref)
-            if data.get("releases"):
-                return data["releases"][0]["id"]
+            query2 = f'"{album}" "{artist}"'
+            data2  = mb_get("release", {"query": query2, "limit": MB_SEARCH_LIMIT}, session, delay_ref)
+            releases2 = data2.get("releases", [])
+            if releases2:
+                return releases2[0]["id"]
         except Exception:
             pass
 
     # Strategy 3: Recording title + artist (requires title)
     if max_attempts >= 3 and title:
         try:
-            data = mb_get("release", {"query": f'recording:"{title}" AND artist:"{artist}"', "limit": MB_SEARCH_LIMIT}, session, delay_ref)
-            if data.get("releases"):
-                return data["releases"][0]["id"]
+            query3 = f'recording:"{title}" AND artist:"{artist}"'
+            data3  = mb_get("release", {"query": query3, "limit": MB_SEARCH_LIMIT}, session, delay_ref)
+            releases3 = data3.get("releases", [])
+            if releases3:
+                return releases3[0]["id"]
         except Exception:
             pass
 
     # Strategy 4: Loose title + artist (requires title)
     if max_attempts >= 4 and title:
         try:
-            data = mb_get("release", {"query": f'"{title}" "{artist}"', "limit": MB_SEARCH_LIMIT}, session, delay_ref)
-            if data.get("releases"):
-                return data["releases"][0]["id"]
+            query4 = f'"{title}" "{artist}"'
+            data4  = mb_get("release", {"query": query4, "limit": MB_SEARCH_LIMIT}, session, delay_ref)
+            releases4 = data4.get("releases", [])
+            if releases4:
+                return releases4[0]["id"]
         except Exception:
             pass
 
@@ -531,47 +543,57 @@ def fetch_artwork(
     img_bytes = None
 
     # 1. Art file override (local disk — highest priority, always fresh)
-    if art_file_override and os.path.exists(art_file_override):
-        with open(art_file_override, "rb") as fh:
-            img_bytes = fh.read()
+    if art_file_override:
+        exists = os.path.exists(art_file_override)
         if verbose:
-            print(f"      [1-Override] ✓ {len(img_bytes)} bytes")
+            print(f"    [1-Override] path={art_file_override!r} exists={exists}")
+        if exists:
+            with open(art_file_override, "rb") as fh:
+                img_bytes = fh.read()
+            if verbose:
+                print(f"    [1-Override] → {len(img_bytes)} bytes ✓")
 
     # 2. Embedded artwork from source MP3/M4A (APIC/covr — local disk, no network)
     if img_bytes is None:
+        loc_exists = bool(loc) and os.path.exists(loc)
+        if verbose:
+            print(f"    [2-APIC] location={loc!r}")
+            print(f"    [2-APIC] file_exists={loc_exists}")
         img_bytes = get_embedded_artwork(loc)
         if verbose:
-            print(f"      [2-APIC]     {'✓ %d bytes' % len(img_bytes) if img_bytes else '✗ None'}")
+            print(f"    [2-APIC] → {'%d bytes ✓' % len(img_bytes) if img_bytes else 'None'}")
 
     # 3. Disk cache (skip all network if we have a previous successful fetch)
     if img_bytes is None and cache_file.exists():
         if verbose:
-            print(f"      [3-Cache]    ✓ HIT")
+            print(f"    [3-Cache] HIT → {cache_file}")
         return cache_file.read_bytes()
+    elif verbose and img_bytes is None:
+        print(f"    [3-Cache] MISS — {cache_file.name}")
 
     # 4. Deezer (network — via Deezer track ID in MP3 TXXX tag or M4A freeform atom)
     if img_bytes is None:
         deezer_id = get_deezer_id(loc)
+        if verbose:
+            print(f"    [4-Deezer] id={deezer_id!r}")
         if deezer_id:
             img_bytes = get_deezer_artwork(deezer_id, session)
             if verbose:
-                print(f"      [4-Deezer]   id={deezer_id} → {'✓ %d bytes' % len(img_bytes) if img_bytes else '✗ None'}")
-        elif verbose:
-            print(f"      [4-Deezer]   ✗ no Deezer ID in tags")
+                print(f"    [4-Deezer] → {'%d bytes ✓' % len(img_bytes) if img_bytes else 'None'}")
 
     # 5. Cover Art Archive (network — via MusicBrainz release ID)
     if img_bytes is None:
+        if verbose:
+            print(f"    [5-CAA] mbid={mbid!r}")
         if mbid:
             img_bytes = get_caa_artwork(mbid, session)
             if verbose:
-                print(f"      [5-CAA]      mbid={mbid[:8]}… → {'✓ %d bytes' % len(img_bytes) if img_bytes else '✗ None'}")
-        elif verbose:
-            print(f"      [5-CAA]      ✗ no MBID")
+                print(f"    [5-CAA] → {'%d bytes ✓' % len(img_bytes) if img_bytes else 'None'}")
 
     if img_bytes:
         cache_file.write_bytes(img_bytes)
     elif verbose:
-        print(f"      [result]     ✗ NO ARTWORK FOUND")
+        print(f"    [RESULT] ✗ NO ARTWORK FOUND")
 
     return img_bytes
 
