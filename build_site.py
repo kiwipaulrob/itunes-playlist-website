@@ -719,7 +719,7 @@ def build_index_page(all_playlist_meta, output_dir, config, playlist_order=None)
                 f"playlists/{slug}/img/{p.name}"
                 for p in img_dir.iterdir()
                 if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
-            ])
+            ])[:50]  # bound: an unbounded cloud bloats index.html
         else:
             # Last resort: construct paths and let browser silently drop 404s
             track_count = meta.get("track_count", 0)
@@ -829,8 +829,15 @@ def build_statistics(input_dir, output_dir):
         "--output", str(stats_json),
     ]
     
+    # Copy stats.html FIRST: nav links point at it unconditionally, so it
+    # must exist even if stats.py then fails/times out. (Copying only on
+    # success left a live nav link to a 404.)
+    if stats_html.exists():
+        shutil.copy2(stats_html, stats_html_dst)
+        print(f"  Copied: stats.html")
+
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if result.returncode == 0:
             print(f"  Generated: stats.json")
         else:
@@ -844,12 +851,7 @@ def build_statistics(input_dir, output_dir):
     except Exception as e:
         print(f"  ERROR running stats.py: {e}")
         return
-    
-    # Copy stats.html to output
-    if stats_html.exists():
-        shutil.copy2(stats_html, stats_html_dst)
-        print(f"  Copied: stats.html")
-    else:
+    if not stats_html.exists():
         print(f"  WARNING: stats.html not found at {stats_html}")
 
 
@@ -858,21 +860,26 @@ def build_statistics(input_dir, output_dir):
 # ---------------------------------------------------------------------------
 
 def serve_output(output_dir, port=8000):
-    """Start a local HTTP server from the output directory."""
+    """Start a local threaded HTTP server for the output directory.
+
+    ThreadingHTTPServer + directory= (no process-wide os.chdir, no
+    single-threaded head-of-line blocking, reusable address).
+    """
     import http.server
-    import socketserver
-    import threading
+    import functools
 
-    os.chdir(output_dir)
-    handler = http.server.SimpleHTTPRequestHandler
-
-    with socketserver.TCPServer(("", port), handler) as httpd:
-        print(f"\n  🌐  Serving at http://localhost:{port}/")
-        print(f"  Press Ctrl+C to stop.\n")
-        try:
-            httpd.serve_forever()
-        except KeyboardInterrupt:
-            print("\n  Server stopped.")
+    handler = functools.partial(
+        http.server.SimpleHTTPRequestHandler, directory=str(output_dir))
+    httpd = http.server.ThreadingHTTPServer(("", port), handler)
+    httpd.allow_reuse_address = True
+    print(f"\n  🌐  Serving at http://localhost:{port}/")
+    print(f"  Press Ctrl+C to stop.\n")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n  Server stopped.")
+    finally:
+        httpd.server_close()
 
 
 # ---------------------------------------------------------------------------
@@ -902,10 +909,11 @@ def main():
     if args.covers_mode:
         config["covers_mode"] = True
 
-    # Prepare output directory
+    # Prepare output directory (dry-run writes NOTHING — not even dirs)
     output_dir = Path(args.output)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "playlists").mkdir(exist_ok=True)
+    if not args.dry_run:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "playlists").mkdir(exist_ok=True)
 
     if args.serve and not args.input:
         serve_output(str(output_dir), args.port)
@@ -920,9 +928,11 @@ def main():
         print("No XML files found. Exiting.")
         sys.exit(1)
 
-    # Load incremental build state
+    # Load incremental build state; prune entries for deleted playlists so
+    # the state file does not grow forever with stale slugs.
     build_state = load_build_state(str(output_dir))
-    new_build_state = dict(build_state)
+    _live_slugs = {p["slug"] for p in playlists}
+    new_build_state = {k: v for k, v in build_state.items() if k in _live_slugs}
 
     # Build each playlist
     print("Building playlists:")

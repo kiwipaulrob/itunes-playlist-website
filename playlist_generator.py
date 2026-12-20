@@ -30,7 +30,7 @@ import threading
 import concurrent.futures
 import unicodedata
 from pathlib import Path
-from urllib.parse import quote, quote_plus, unquote, urlparse
+from urllib.parse import quote_plus, unquote, urlparse
 from urllib.request import url2pathname
 
 try:
@@ -44,8 +44,7 @@ except ImportError:
     sys.exit("plistlib not found (requires Python 3.x standard library)")
 
 try:
-    from mutagen.id3 import ID3, ID3NoHeaderError
-    from mutagen.mp3 import MP3
+    from mutagen.id3 import ID3
     from mutagen.mp4 import MP4
     MUTAGEN_AVAILABLE = True
 except ImportError:
@@ -265,10 +264,9 @@ def parse_itunes_xml(xml_path: str, playlist_name: str | None = None):
         info = tracks_dict.get(tid, {})
         loc  = info.get("Location", "")
         if loc.startswith("file://"):
-            # url2pathname handles cross-platform correctly:
-            # Mac/Linux: file:///path/to/file  → /path/to/file
-            # Windows:   file:///C:/path/file  → C:\path\file
-            loc = url2pathname(unquote(loc[7:]))
+            # url2pathname handles file://localhost/ and file:/// correctly
+            # (stripping just "file://" broke localhost URLs into relative paths).
+            loc = url2pathname(unquote(loc))
         else:
             loc = unquote(loc)
 
@@ -277,15 +275,14 @@ def parse_itunes_xml(xml_path: str, playlist_name: str | None = None):
         album  = info.get("Album", "")
         year   = info.get("Year", "")
 
-        # Covers mode: title may be "Song Title [orig. Original Artist]"
-        # or "Song Title [Original Artist]"
+        # Covers mode: title carries "Song Title (orig. Original Artist)".
+        # Require the literal "orig." marker — a bare trailing "(Live)" etc.
+        # must NOT be misread as the original artist (stats.py agrees).
         orig_artist = ""
-        m = re.match(r"^(.*)\s*[\[\(](.*?)[\]\)]$", title)
+        m = re.match(r"^(.*?)\s*\(orig\.\s*(.*?)\)\s*$", title)
         if m:
             title       = m.group(1).strip()
             orig_artist = m.group(2).strip()
-            # Strip any leading "orig." prefix already in the bracketed text
-            orig_artist = re.sub(r"^orig\.\s*", "", orig_artist, flags=re.IGNORECASE)
 
         tracks.append({
             "number":      i,
@@ -320,12 +317,10 @@ def get_deezer_id(file_path: str) -> str | None:
         return None
     if not file_path or not os.path.exists(file_path):
         return None
-    resolved_path = file_path
-    
-    ext = os.path.splitext(resolved_path)[1].lower()
+    ext = os.path.splitext(file_path)[1].lower()
     try:
         if ext == ".m4a":
-            tags = MP4(resolved_path)
+            tags = MP4(file_path)
             for key, vals in tags.items():
                 if "deezer" in key.lower():
                     v = vals[0] if isinstance(vals, list) else vals
@@ -336,7 +331,7 @@ def get_deezer_id(file_path: str) -> str | None:
                     if v.isdigit():
                         return v
         else:
-            tags = ID3(resolved_path)
+            tags = ID3(file_path)
             for key in tags.keys():
                 if key.startswith("TXXX:") and "deezer" in key.lower():
                     val = str(tags[key].text[0]).strip()
@@ -358,17 +353,15 @@ def get_embedded_artwork(file_path: str) -> bytes | None:
         return None
     if not file_path or not os.path.exists(file_path):
         return None
-    resolved_path = file_path
-    
-    ext = os.path.splitext(resolved_path)[1].lower()
+    ext = os.path.splitext(file_path)[1].lower()
     try:
         if ext == ".m4a":
-            tags = MP4(resolved_path)
+            tags = MP4(file_path)
             covers = tags.get("covr", [])
             if covers:
                 return bytes(covers[0])
         else:
-            tags = ID3(resolved_path)
+            tags = ID3(file_path)
             apic_frames = [v for k, v in tags.items() if k.startswith("APIC")]
             if not apic_frames:
                 return None
@@ -553,7 +546,6 @@ def fetch_artwork(
     art_file_override: str | None,
     art_cache_dir: Path,
     session: requests.Session,
-    delay_ref: list,
     verbose: bool = False,
 ) -> bytes | None:
     """
@@ -582,6 +574,16 @@ def fetch_artwork(
             if verbose:
                 print(f"    [1-Override] → {len(img_bytes)} bytes ✓")
 
+    # Fast path: previous successful fetch on disk — serve it without
+    # re-opening the media file (embedded check below would re-read tags).
+    if img_bytes is None and cache_file.exists():
+        if verbose:
+            print(f"    [2-Cache] HIT → {cache_file}")
+        try:
+            return cache_file.read_bytes()
+        except OSError:
+            pass
+
     # 2. Embedded artwork from source MP3/M4A (APIC/covr — local disk, no network)
     if img_bytes is None:
         loc_exists = bool(loc) and os.path.exists(loc)
@@ -592,7 +594,7 @@ def fetch_artwork(
         if verbose:
             print(f"    [2-APIC] → {'%d bytes ✓' % len(img_bytes) if img_bytes else 'None'}")
 
-    # 3. Disk cache (skip all network if we have a previous successful fetch)
+    # 3. Disk cache (reached only if the fast-path read above failed)
     if img_bytes is None and cache_file.exists():
         if verbose:
             print(f"    [3-Cache] HIT → {cache_file}")
@@ -667,12 +669,29 @@ def bytes_to_data_uri(img_bytes: bytes) -> str:
 # ── Link helpers ───────────────────────────────────────────────────────────────
 
 def classify_link(url: str) -> str:
-    """Map a URL to a short service key using domain fragment matching."""
-    url_l = url.lower()
+    """Map a URL to a short service key by matching the URL's HOST.
+
+    Matches within the host only (never the path/query): a stray
+    "evil.com/?pitchfork" must not classify as Pitchfork. Fragment rule:
+    the fragment must appear in the host at a label boundary (start, or
+    immediately after a "." or "-"), so bare fragments like "pitchfork"
+    match pitchfork.com while "notpitchfork.com" does not.
+    """
+    host = urlparse(url).netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    host = host.split(":")[0]  # strip port
     for key, _label, domain_frag, _cat in LINK_DEFS:
-        if domain_frag in url_l:
+        frag = domain_frag.lower()
+        # allmusic_rev uses "allmusic.com/album" (path-bearing fragment):
+        # fall back to full-URL host+path check for those.
+        if "/" in frag:
+            if frag in url.lower() and (host == frag.split("/")[0] or host.endswith("." + frag.split("/")[0])):
+                return key
+            continue
+        if host == frag or host.startswith(frag + ".") or ("." + frag + ".") in host or host.endswith("." + frag):
             return key
-    if "musicbrainz.org" in url_l:
+    if host == "musicbrainz.org" or host.endswith(".musicbrainz.org"):
         return "musicbrainz"
     return "other"
 
@@ -721,14 +740,18 @@ def best_links(raw_links: list[dict], mbid: str | None, artist: str = "", album:
             favicon  = LINK_FAVICON_DOMAINS.get(key, "")
         elif rtype == "review":
             # Unknown review site — label from domain, keep as review
-            domain   = urlparse(url).netloc.lstrip("www.")
+            domain   = urlparse(url).netloc
+            if domain.startswith("www."):
+                domain = domain[4:]
             category = "review"
             label    = domain.split(".")[0].title()
             favicon  = domain
             key      = f"review:{domain}"
         else:
             # Unknown database/other link
-            domain   = urlparse(url).netloc.lstrip("www.")
+            domain   = urlparse(url).netloc
+            if domain.startswith("www."):
+                domain = domain[4:]
             category = "db"
             label    = domain.split(".")[0].title()
             favicon  = ""
@@ -1076,7 +1099,7 @@ def generate_playlist(
 
         # ── Artwork ────────────────────────────────────────────────────────────
         art_override = art_file_overrides.get(num)
-        img_bytes    = fetch_artwork(t, mbid, art_override, _art_cache, session, delay_ref, verbose=verbose)
+        img_bytes    = fetch_artwork(t, mbid, art_override, _art_cache, session, verbose=verbose)
 
         m_art = None
         if img_bytes and save_art_files:

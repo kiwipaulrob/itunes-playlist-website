@@ -11,7 +11,6 @@ Reads all iTunes XML files and computes:
 Outputs JSON for use by stats.html.
 """
 
-import os
 import re
 import sys
 import json
@@ -19,8 +18,6 @@ import argparse
 import plistlib
 from pathlib import Path
 from collections import defaultdict, Counter
-from urllib.request import url2pathname
-from urllib.parse import unquote
 
 
 def parse_itunes_xml(xml_path: str):
@@ -81,6 +78,15 @@ def parse_itunes_xml(xml_path: str):
     return tracks
 
 
+# Hoisted: compiled once at module level (was recompiled per call, and
+# clean_artist_name is called twice per track in compute_statistics).
+_CLEAN_PATTERNS = [
+    re.compile(r'\s*-?\s*(live|live version|live at|acoustic|remix|version|cover|remaster|remastered)\s*$', re.IGNORECASE),
+    re.compile(r'\s*\(live\)\s*$', re.IGNORECASE),
+    re.compile(r'\s*\[live\]\s*$', re.IGNORECASE),
+]
+
+
 def clean_artist_name(artist: str) -> str:
     """
     Remove descriptive labels from artist names (e.g., 'Elvis - live' -> 'Elvis').
@@ -88,18 +94,9 @@ def clean_artist_name(artist: str) -> str:
     """
     if not artist:
         return artist
-    
-    # List of patterns to remove (case-insensitive)
-    labels_to_remove = [
-        r'\s*-?\s*(live|live version|live at|acoustic|remix|version|cover|remaster|remastered)\s*$',
-        r'\s*\(live\)\s*$',
-        r'\s*\[live\]\s*$',
-    ]
-    
     cleaned = artist
-    for pattern in labels_to_remove:
-        cleaned = re.sub(pattern, '', cleaned, flags=re.IGNORECASE)
-    
+    for pattern in _CLEAN_PATTERNS:
+        cleaned = pattern.sub('', cleaned)
     return cleaned.strip()
 
 
@@ -129,14 +126,13 @@ def compute_statistics(xml_input_dir: str):
 
     total_tracks = len(all_tracks)
     
-    # Clean artist names and filter out empty strings
-    # Unique artists (cleaned of descriptive labels)
-    orig_artists = set(
-        clean_artist_name(t.get("orig_artist", "")) 
-        for t in all_tracks 
-        if clean_artist_name(t.get("orig_artist", "")).strip()
-    )
-    cover_artists = set(t.get("artist", "") for t in all_tracks if t.get("artist", "").strip())
+    # Clean artist names ONCE per track (was: twice per track in the
+    # comprehension). Both sides cleaned so totals are comparable.
+    for t in all_tracks:
+        t["_orig_clean"] = clean_artist_name(t.get("orig_artist", ""))
+        t["_cover_clean"] = clean_artist_name(t.get("artist", ""))
+    orig_artists = {t["_orig_clean"] for t in all_tracks if t["_orig_clean"].strip()}
+    cover_artists = {t["_cover_clean"] for t in all_tracks if t["_cover_clean"].strip()}
     
     total_orig_artists = len(orig_artists)
     total_cover_artists = len(cover_artists)
@@ -146,11 +142,7 @@ def compute_statistics(xml_input_dir: str):
     total_hours = total_ms / (1000 * 3600)
 
     # Top original artists by frequency (cleaned of descriptive labels)
-    orig_artist_counts = Counter()
-    for t in all_tracks:
-        cleaned = clean_artist_name(t.get("orig_artist", ""))
-        if cleaned.strip():
-            orig_artist_counts[cleaned] += 1
+    orig_artist_counts = Counter(t["_orig_clean"] for t in all_tracks if t["_orig_clean"].strip())
     
     top_orig_artists = orig_artist_counts.most_common(10)
 
@@ -167,11 +159,8 @@ def compute_statistics(xml_input_dir: str):
     
     decades_sorted = sorted(songs_by_decade.items())
 
-    # Most prolific cover artists
-    cover_artist_counts = Counter()
-    for t in all_tracks:
-        if t.get("artist", "").strip():
-            cover_artist_counts[t["artist"]] += 1
+    # Most prolific cover artists (cleaned, comparable with originals)
+    cover_artist_counts = Counter(t["_cover_clean"] for t in all_tracks if t["_cover_clean"].strip())
     
     top_cover_artists = cover_artist_counts.most_common(10)
 

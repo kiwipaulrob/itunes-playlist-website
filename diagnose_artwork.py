@@ -63,7 +63,12 @@ def parse_xml(xml_path: Path, music_root: str):
     playlists = data.get("Playlists", [])
     if not playlists:
         raise ValueError("No playlists found in XML")
-    pl = playlists[0]
+    # Same selection rule as generator/stats: first non-Master playlist
+    # with items (playlists[0] is typically the Master/Library playlist).
+    pl = next(
+        (p for p in playlists if not p.get("Master") and p.get("Playlist Items")),
+        playlists[0],
+    )
     playlist_name = pl.get("Name", xml_path.stem)
     track_ids = [item["Track ID"] for item in pl.get("Playlist Items", [])]
     all_tracks = data.get("Tracks", {})
@@ -274,7 +279,11 @@ def main():
         sys.exit(0)
 
     xml_path    = Path(sys.argv[1])
-    filter_nums = {int(x) for x in sys.argv[2:]} if len(sys.argv) > 2 else None
+    try:
+        filter_nums = {int(x) for x in sys.argv[2:]} if len(sys.argv) > 2 else None
+    except ValueError:
+        print("ERROR: track filters must be numbers, e.g.: diagnose_artwork.py playlist.xml 5 12")
+        sys.exit(2)
 
     cfg        = load_config()
     music_root = cfg.get("paths", "music_root", fallback=r"P:\music")
