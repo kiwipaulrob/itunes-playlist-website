@@ -17,6 +17,7 @@ Or imported as a module by build_site.py:
 import argparse
 import base64
 import hashlib
+import html
 import json
 import os
 import re
@@ -405,21 +406,44 @@ def get_deezer_artwork(deezer_id: str, session: requests.Session) -> bytes | Non
 # ── MusicBrainz helpers ────────────────────────────────────────────────────────
 
 def mb_get(path: str, params: dict, session: requests.Session, delay_ref: list) -> dict:
-    """Rate-limited MusicBrainz GET. delay_ref is a 1-element list holding last_request_time."""
-    with mb_lock:
-        elapsed = time.time() - delay_ref[0]
-        if elapsed < MB_DELAY:
-            time.sleep(MB_DELAY - elapsed)
-        delay_ref[0] = time.time()
+    """Rate-limited MusicBrainz GET with 429/503 backoff.
 
-    r = session.get(
-        f"{MB_BASE}/{path}",
-        params={**params, "fmt": "json"},
-        headers={"User-Agent": MB_AGENT},
-        timeout=MB_TIMEOUT,
-    )
-    r.raise_for_status()
-    return r.json()
+    delay_ref is a 1-element list holding last_request_time. On throttling
+    (429/503) honours Retry-After (capped 30s) with exponential fallback —
+    previously the exception was swallowed by callers and cascaded into
+    further search strategies, amplifying load against a throttling server.
+    """
+    last_exc = None
+    for attempt in range(3):
+        with mb_lock:
+            elapsed = time.time() - delay_ref[0]
+            if elapsed < MB_DELAY:
+                time.sleep(MB_DELAY - elapsed)
+            delay_ref[0] = time.time()
+
+        r = session.get(
+            f"{MB_BASE}/{path}",
+            params={**params, "fmt": "json"},
+            headers={"User-Agent": MB_AGENT},
+            timeout=MB_TIMEOUT,
+        )
+        if r.status_code in (429, 503) and attempt < 2:
+            retry_after = r.headers.get("Retry-After", "")
+            try:
+                wait = min(float(retry_after), 30.0)
+            except ValueError:
+                wait = min(2.0 ** attempt * MB_DELAY, 30.0)
+            time.sleep(wait)
+            continue
+        try:
+            r.raise_for_status()
+        except Exception as e:
+            last_exc = e
+            break
+        return r.json()
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"MusicBrainz request failed after retries: {path}")
 
 
 def find_mbid_by_album_artist(album: str, artist: str, session: requests.Session, delay_ref: list, title: str = "") -> str | None:
@@ -481,8 +505,13 @@ def find_mbid_by_album_artist(album: str, artist: str, session: requests.Session
     return None
 
 
-def get_release_links(mbid: str, session: requests.Session, delay_ref: list) -> list[dict]:
-    """Fetch URL relationships for a MusicBrainz release. Returns list of {type, url}."""
+def get_release_links(mbid: str, session: requests.Session, delay_ref: list) -> list[dict] | None:
+    """Fetch URL relationships for a MusicBrainz release.
+
+    Returns the list on success (possibly empty), or None on ANY error.
+    Callers must not cache None/empty-on-error as a valid empty result —
+    that permanently poisons the links cache after one transient outage.
+    """
     try:
         data = mb_get(
             f"release/{mbid}",
@@ -498,7 +527,7 @@ def get_release_links(mbid: str, session: requests.Session, delay_ref: list) -> 
             links.append({"type": rtype, "url": url})
         return links
     except Exception:
-        return []
+        return None
 
 
 def get_caa_artwork(mbid: str, session: requests.Session) -> bytes | None:
@@ -567,7 +596,10 @@ def fetch_artwork(
     if img_bytes is None and cache_file.exists():
         if verbose:
             print(f"    [3-Cache] HIT → {cache_file}")
-        return cache_file.read_bytes()
+        try:
+            return cache_file.read_bytes()
+        except OSError:
+            pass  # torn write by another thread — fall through to network
     elif verbose and img_bytes is None:
         print(f"    [3-Cache] MISS — {cache_file.name}")
 
@@ -591,15 +623,32 @@ def fetch_artwork(
                 print(f"    [5-CAA] → {'%d bytes ✓' % len(img_bytes) if img_bytes else 'None'}")
 
     if img_bytes:
-        cache_file.write_bytes(img_bytes)
+        # Atomic write: temp file + os.replace, so concurrent readers never
+        # observe a half-written cache entry.
+        try:
+            _tmp = cache_file.with_suffix(".jpg.tmp")
+            _tmp.write_bytes(img_bytes)
+            os.replace(_tmp, cache_file)
+        except OSError:
+            pass
     elif verbose:
         print(f"    [RESULT] ✗ NO ARTWORK FOUND")
 
     return img_bytes
 
 
-def _art_cache_key(track: dict, mbid: str | None, override: str | None) -> str:
-    raw = f"{mbid or ''}-{override or ''}-{track.get('artist','')}-{track.get('album','')}"
+def _art_cache_key(track: dict, mbid: str | None, override: str | None, deezer_id: str | None = None) -> str:
+    # Include every input that selects the artwork: override file, source
+    # location, title and Deezer ID — not just artist/album/MBID (two tracks
+    # on one album must not share one cache file).
+    raw = "-".join([
+        mbid or "", override or "",
+        track.get("location", "") or "",
+        track.get("title", "") or "",
+        track.get("artist", "") or "",
+        track.get("album", "") or "",
+        deezer_id or "",
+    ])
     return hashlib.md5(raw.encode()).hexdigest()[:16]
 
 
@@ -759,17 +808,24 @@ def render_track_card(track: dict, art_src: str, links: list[dict], covers_mode:
     album  = track.get("album_display", track.get("album", ""))
     year   = track.get("year", "")
 
-    # Artist line: "Cover Artist — Album (Year)" all on one line
+    # Artist line: "Cover Artist — Album (Year)" all on one line.
+    # Escape BEFORE composing: track data is untrusted metadata (an "&" or
+    # "<" in a title must not corrupt markup or inject script).
+    e_title  = html.escape(title)
+    e_artist = html.escape(artist)
+    e_album  = html.escape(album)
+    e_year   = html.escape(year)
+    e_orig   = html.escape(orig)
     if album:
-        year_suffix = f" ({year})" if year else ""
-        artist_line = f"{artist} &ndash; {album}{year_suffix}"
+        year_suffix = f" ({e_year})" if year else ""
+        artist_line = f"{e_artist} &ndash; {e_album}{year_suffix}"
     elif year:
-        artist_line = f"{artist} ({year})"
+        artist_line = f"{e_artist} ({e_year})"
     else:
-        artist_line = artist
+        artist_line = e_artist
 
     orig_html = (
-        f'<div class="track-original">{ORIG_LABEL} {orig}</div>'
+        f'<div class="track-original">{html.escape(ORIG_LABEL)} {e_orig}</div>'
         if covers_mode and orig else ""
     )
 
@@ -777,13 +833,13 @@ def render_track_card(track: dict, art_src: str, links: list[dict], covers_mode:
         favicon_html = ""
         if lnk.get("favicon_domain"):
             favicon_html = (
-                f'<img src="{FAVICON_CDN}'
-                f'?domain={lnk["favicon_domain"]}&sz=16" class="pill-favicon" alt="" loading="lazy">'
+                f'<img src="{html.escape(FAVICON_CDN, quote=True)}'
+                f'?domain={html.escape(lnk["favicon_domain"], quote=True)}&sz=16" class="pill-favicon" alt="" loading="lazy">'
             )
         css = "track-link-pill pill-review" if lnk.get("category") == "review" else "track-link-pill"
         return (
-            f'<a class="{css}" href="{lnk["url"]}" '
-            f'target="_blank" rel="noopener">{favicon_html}{lnk["label"]}</a>'
+            f'<a class="{css}" href="{html.escape(lnk["url"], quote=True)}" '
+            f'target="_blank" rel="noopener">{favicon_html}{html.escape(lnk["label"])}</a>'
         )
 
     link_pills = "".join(_pill(lnk) for lnk in links)
@@ -791,11 +847,11 @@ def render_track_card(track: dict, art_src: str, links: list[dict], covers_mode:
     return f"""
     <div class="track-card">
       <div class="track-art-wrap">
-        <img src="{art_src}" alt="{title} — {artist}" loading="lazy">
+        <img src="{html.escape(art_src, quote=True)}" alt="{e_title} — {e_artist}" loading="lazy">
         <span class="track-number-badge">{num:02d}</span>
       </div>
       <div class="track-info">
-        <div class="track-title">{title}</div>
+        <div class="track-title">{e_title}</div>
         <div class="track-artist">{artist_line}</div>
         {orig_html}
       </div>
@@ -830,15 +886,15 @@ def render_playlist_page(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{display_name} — {site_title}</title>
+<title>{html.escape(display_name)} — {html.escape(site_title)}</title>
 <link rel="stylesheet" href="../../style.css">
-<style>:root {{ --accent: {accent_color}; }}</style>
+<style>:root {{ --accent: {html.escape(accent_color, quote=True)}; }}</style>
 </head>
 <body>
 
 <header class="site-header">
   <div class="site-header-inner">
-    <div class="site-logo"><a href="../../">{site_title}</a></div>
+    <div class="site-logo"><a href="../../">{html.escape(site_title)}</a></div>
     <nav class="site-nav">
       <a href="../../">Playlists</a>
       <a href="../../search.html">Search</a>
@@ -848,7 +904,7 @@ def render_playlist_page(
 
 <div class="page-header">
   <div class="page-header-label">Playlist</div>
-  <h1 class="page-header-title">{display_name}</h1>
+  <h1 class="page-header-title">{html.escape(display_name)}</h1>
   <div class="page-header-meta">{meta_str}</div>
 </div>
 
@@ -928,8 +984,12 @@ def generate_playlist(
 
     links_cache = {}
     if _links_cache_path.exists():
-        with open(_links_cache_path, encoding='utf-8') as f:
-            links_cache = json.load(f)
+        try:
+            with open(_links_cache_path, encoding='utf-8') as f:
+                links_cache = json.load(f)
+        except (ValueError, OSError) as e:
+            print(f"  WARNING: unreadable links cache {_links_cache_path.name} ({e}); starting fresh")
+            links_cache = {}
 
     # Lock protecting links_cache reads/writes across threads
     _links_cache_lock = threading.Lock()
@@ -950,6 +1010,18 @@ def generate_playlist(
     missing_art = []
 
     def process_track(t_idx, t):
+        try:
+            return _process_track_inner(t_idx, t)
+        except Exception as e:
+            # One bad track must not abort the whole playlist build.
+            print(f"  WARNING: track {t.get('number')} failed ({t.get('title')!r}): {type(e).__name__}: {e}")
+            return (t_idx, ART_PLACEHOLDER, [],
+                    {"num": str(t.get("number", "?")), "num_padded": f"{t.get('number', 0):02d}",
+                     "title": t.get("title", ""), "artist": t.get("artist", ""),
+                     "album": t.get("album_display", t.get("album", "")),
+                     "img_filename": f"{t.get('number', 0):02d}.jpg"})
+
+    def _process_track_inner(t_idx, t):
         session    = _get_thread_session()  # per-thread — no shared state across workers
         num        = str(t["number"])
         num_padded = f"{t['number']:02d}"
@@ -957,34 +1029,41 @@ def generate_playlist(
             print(f"  [{num_padded}] {t['title']} — {t['artist']}")
 
         # ── MusicBrainz lookup ─────────────────────────────────────────────────
+        # Cache key includes TITLE: strategies 3-4 search by title, so a
+        # title-derived MBID must not be reused for other tracks on the album.
         mbid = mbid_overrides.get(num)
+        mbid_key = f"{t['artist']}|{t['album']}|{t.get('title', '')}"
+        links_key = f"{t['artist']}|{t['album']}"
         if not mbid:
-            cache_key = f"{t['artist']}|{t['album']}"
             with _links_cache_lock:
-                cached_mbid = links_cache.get(cache_key, {}).get("mbid")
+                cached_mbid = links_cache.get(mbid_key, {}).get("mbid")
             if cached_mbid:
                 mbid = cached_mbid
             else:
                 mbid = find_mbid_by_album_artist(
                     t["album"], t["artist"], session, delay_ref, title=t.get("title", "")
                 )
-                with _links_cache_lock:
-                    if cache_key not in links_cache:
-                        links_cache[cache_key] = {}
-                    links_cache[cache_key]["mbid"] = mbid
+                if mbid:
+                    with _links_cache_lock:
+                        if mbid_key not in links_cache:
+                            links_cache[mbid_key] = {}
+                        links_cache[mbid_key]["mbid"] = mbid
 
         # ── Link lookup ────────────────────────────────────────────────────────
-        cache_key = f"{t['artist']}|{t['album']}"
         with _links_cache_lock:
-            cached_links = links_cache.get(cache_key, {}).get("links")
+            cached_links = links_cache.get(links_key, {}).get("links")
         if cached_links is not None:
             raw_links = cached_links
         elif mbid:
-            raw_links = get_release_links(mbid, session, delay_ref)
-            with _links_cache_lock:
-                if cache_key not in links_cache:
-                    links_cache[cache_key] = {}
-                links_cache[cache_key]["links"] = raw_links
+            fetched = get_release_links(mbid, session, delay_ref)
+            if fetched is None:
+                fetched = []  # transient failure: use empty now, cache nothing
+            else:
+                with _links_cache_lock:
+                    if links_key not in links_cache:
+                        links_cache[links_key] = {}
+                    links_cache[links_key]["links"] = fetched
+            raw_links = fetched
         else:
             raw_links = []
 
@@ -1026,7 +1105,11 @@ def generate_playlist(
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
         futures = {executor.submit(process_track, i, t): i for i, t in enumerate(tracks)}
         for future in concurrent.futures.as_completed(futures):
-            i, art_src, tl, m_art = future.result()
+            try:
+                i, art_src, tl, m_art = future.result()
+            except Exception as e:
+                print(f"  WARNING: track worker failed: {type(e).__name__}: {e}")
+                continue
             track_arts[i]  = art_src
             track_links[i] = tl
             if m_art:

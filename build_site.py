@@ -16,6 +16,7 @@ import os
 import configparser
 import re
 import unicodedata
+import html
 import shutil
 import subprocess
 import concurrent.futures
@@ -366,11 +367,17 @@ def build_playlist(playlist, output_dir, config, covers_mode=False, dry_run=Fals
         playlist["xml_path"],
         "--output-dir", str(playlist_output_dir),
         "--img-dir", str(playlist_output_dir / "img"),
-        "--site-root",   # Use root-relative paths
+        "--slug", slug,
+        "--site-title", config.get("site_title", "Playlists"),
+        "--accent-color", config.get("accent_color", "#e8b84b"),
     ]
 
-    if covers_mode or config.get("covers_mode"):
+    # covers_mode is resolved once by the caller (CLI > config.ini > default);
+    # pass BOTH states explicitly (the generator CLI defaults to True).
+    if covers_mode:
         cmd.append("--covers-mode")
+    else:
+        cmd.append("--no-covers-mode")
 
     if playlist["overrides_path"]:
         cmd.extend(["--overrides", playlist["overrides_path"]])
@@ -524,20 +531,21 @@ SEARCH_HTML = '''<!DOCTYPE html>
       const totalTracks = results.length;
       stats.textContent = `${{totalTracks}} result${{totalTracks !== 1 ? 's' : ''}} across ${{grouped.length}} playlist${{grouped.length !== 1 ? 's' : ''}}`;
 
+      const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
       container.innerHTML = grouped.map(group => `
         <div class="search-group">
           <h2 class="search-group-title">
-            <a href="${{group.url}}">${{group.playlist}}</a>
+            <a href="${{esc(group.url)}}">${{esc(group.playlist)}}</a>
             <span class="search-group-count">${{group.tracks.length}} match${{group.tracks.length !== 1 ? 'es' : ''}}</span>
           </h2>
           <div class="search-tracks">
             ${{group.tracks.map(t => `
               <div class="search-track">
-                <span class="st-title">${{t.title}}</span>
+                <span class="st-title">${{esc(t.title)}}</span>
                 <span class="st-sep">—</span>
-                <span class="st-artist">${{t.artist}}</span>
-                ${{t.orig_artist ? `<span class="st-orig">orig. ${{t.orig_artist}}</span>` : ''}}
-                ${{t.year ? `<span class="st-year">${{t.year}}</span>` : ''}}
+                <span class="st-artist">${{esc(t.artist)}}</span>
+                ${{t.orig_artist ? `<span class="st-orig">orig. ${{esc(t.orig_artist)}}</span>` : ''}}
+                ${{t.year ? `<span class="st-year">${{esc(t.year)}}</span>` : ''}}
               </div>
             `).join('')}}
           </div>
@@ -670,7 +678,6 @@ def build_index_page(all_playlist_meta, output_dir, config, playlist_order=None)
     """Generate index.html landing page."""
     site_title = config.get("site_title", "Playlist Archive")
     site_tagline = config.get("site_tagline", "")
-    accent = config.get("accent_color", "#e8b84b")
 
     # Apply playlist order if specified
     order = playlist_order or config.get("playlist_order", [])
@@ -690,7 +697,7 @@ def build_index_page(all_playlist_meta, output_dir, config, playlist_order=None)
             parts = yr.split("–")
             try:
                 all_years.extend([int(p) for p in parts if p.isdigit()])
-            except:
+            except Exception:
                 pass
 
     year_range_html = ""
@@ -722,17 +729,17 @@ def build_index_page(all_playlist_meta, output_dir, config, playlist_order=None)
             ]
         cloud_lines = []
         for img_src in art_imgs:
-            cloud_lines.append(f'          <img class="cloud-img" src="{img_src}" alt="" loading="lazy" onerror="this.style.display=\'none\'">')
+            cloud_lines.append(f'          <img class="cloud-img" src="{html.escape(img_src, quote=True)}" alt="" loading="lazy" onerror="this.style.display=\'none\'">')
         if not cloud_lines:
             cloud_lines.append('          <div class="cloud-placeholder"></div>')
 
-        yr_range = meta.get("year_range", "").replace("–", "&ndash;")
+        yr_range = html.escape(meta.get("year_range", "")).replace("–", "&ndash;")
         card_year_html = f'<span class="card-year-range">{yr_range}</span>' if yr_range else ''
 
         card = PLAYLIST_CARD_HTML.format(
-            url=meta.get("url", "#"),
-            name_escaped=meta.get("name", "").replace('"', '&quot;'),
-            name=meta.get("name", ""),
+            url=html.escape(meta.get("url", "#"), quote=True),
+            name_escaped=html.escape(meta.get("name", ""), quote=True),
+            name=html.escape(meta.get("name", "")),
             track_count=meta.get("track_count", 0),
             order_index=order_index,
             cloud_imgs="\n".join(cloud_lines),
@@ -959,11 +966,25 @@ def main():
             return (status, playlist, meta, pre_hash)
         return ('skipped_cached', playlist, meta, pre_hash)
 
+    # Duplicate slugs would collide in output dirs and order_map — fail fast.
+    _seen_slugs = {}
+    for _p in playlists:
+        if _p['slug'] in _seen_slugs:
+            print(f"  ERROR: duplicate playlist slug '{_p['slug']}' "
+                  f"('{_seen_slugs[_p['slug']]}' vs '{_p['name']}') — rename one XML file.")
+            sys.exit(1)
+        _seen_slugs[_p['slug']] = _p['name']
+
     # Dictionary to keep the correct original order while collecting metas
     order_map = {p['slug']: idx for idx, p in enumerate(playlists)}
     all_playlist_meta = [None] * len(playlists)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+    # SEQUENTIAL playlist builds: each generator subprocess paces MusicBrainz
+    # only within itself (mb_lock is process-local). Parallel subprocesses
+    # would multiply the aggregate MB request rate (~4 req/s) and invite 503s.
+    # Per-playlist parallelism lives inside the generator (tracks), where the
+    # pacing lock is genuinely shared.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
         futures = {executor.submit(process_playlist, p): p for p in playlists}
         for future in concurrent.futures.as_completed(futures):
             _p = futures[future]
