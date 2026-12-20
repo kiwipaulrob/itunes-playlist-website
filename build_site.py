@@ -942,7 +942,8 @@ def main():
                 verbose=verbose,
             )
             # 'failed' (not 'built') when meta is None: caller records no hash.
-            status = 'built' if meta else 'failed'
+            # Dry-run returns None by design — classify as 'dryrun', not failure.
+            status = 'built' if meta else ('dryrun' if args.dry_run else 'failed')
             return (status, playlist, meta, pre_hash)
         try:
             with open(meta_path, encoding='utf-8') as f:
@@ -954,7 +955,7 @@ def main():
                 dry_run=args.dry_run,
                 verbose=verbose,
             )
-            status = 'built' if meta else 'failed'
+            status = 'built' if meta else ('dryrun' if args.dry_run else 'failed')
             return (status, playlist, meta, pre_hash)
         return ('skipped_cached', playlist, meta, pre_hash)
 
@@ -985,9 +986,12 @@ def main():
             elif status == 'failed':
                 # No hash recorded: next run retries this playlist.
                 # Drop any stale entry so it cannot masquerade as clean.
+                # (Dry-run returns 'dryrun' status, never reaches here.)
                 new_build_state.pop(playlist["slug"], None)
                 print(f"  FAILED: {playlist['name']} (will retry next run)")
                 skipped_count += 1
+            elif status == 'dryrun':
+                built_count += 1
             else:
                 if status == 'skipped_cached':
                     print(f"  Skipped (unchanged): {playlist['name']}")
